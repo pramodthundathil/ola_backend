@@ -86,9 +86,13 @@ urlpatterns = [
     path('loans/<int:plan_id>/manual-action/', views.LoanManualActionAPIView.as_view(), name='loan-manual-action'),
     path('emi-schedule/<int:emi_id>/create-invoice/', views.EMIInvoiceCreateAPIView.as_view(), name='emi-create-invoice'),
 
-    # REPORTS (P&L, BALANCE SHEET)
+    # REPORTS (P&L, BALANCE SHEET, TRIAL BALANCE, GENERAL LEDGER, YEAR END CLOSE)
     path('reports/pl/', views.ProfitLossReportAPIView.as_view(), name='reports-pl'),
     path('reports/balance-sheet/', views.BalanceSheetReportAPIView.as_view(), name='reports-balance-sheet'),
+    path('reports/trial-balance/', views.TrialBalanceReportAPIView.as_view(), name='reports-trial-balance'),
+    path('reports/general-ledger/', views.GeneralLedgerReportAPIView.as_view(), name='reports-general-ledger'),
+    path('reports/year-end-close/', views.YearEndClosingAPIView.as_view(), name='reports-year-end-close'),
+    path('chart-of-accounts/tree/', views.ChartOfAccountsTreeAPIView.as_view(), name='chart-of-accounts-tree'),
 
     # FIXED ASSETS
     path('fixed-asset-types/', views.FixedAssetTypeListCreateAPIView.as_view(), name='fixed-asset-types-list-create'),

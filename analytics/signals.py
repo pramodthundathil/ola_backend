@@ -37,6 +37,8 @@ def safe_delay(task, *args, **kwargs):
 @receiver(post_save, sender=Customer)
 def customer_saved_handler(sender, instance, created, **kwargs):
     """Trigger update of customer metrics on customer creation"""
+    if kwargs.get('raw'):
+        return
     date_str = timezone.now().strftime('%Y-%m-%d')
     safe_delay(update_customer_analytics_task, date_str)
 
@@ -44,6 +46,8 @@ def customer_saved_handler(sender, instance, created, **kwargs):
 @receiver(post_save, sender=CreditApplication)
 def credit_application_saved_handler(sender, instance, created, **kwargs):
     """Trigger update of daily and executive funnel analytics"""
+    if kwargs.get('raw'):
+        return
     date_str = instance.application_date.strftime('%Y-%m-%d') if getattr(instance, 'application_date', None) else timezone.now().strftime('%Y-%m-%d')
     safe_delay(update_daily_analytics_task, date_str)
     safe_delay(update_executive_analytics_task, date_str)
@@ -52,6 +56,8 @@ def credit_application_saved_handler(sender, instance, created, **kwargs):
 @receiver(post_save, sender=FinancePlan)
 def finance_plan_saved_handler(sender, instance, created, **kwargs):
     """Trigger update of daily, store, and device aggregates on loan events"""
+    if kwargs.get('raw'):
+        return
     date_str = instance.created_at.strftime('%Y-%m-%d') if getattr(instance, 'created_at', None) else timezone.now().strftime('%Y-%m-%d')
     safe_delay(update_daily_analytics_task, date_str)
     safe_delay(update_merchant_analytics_task, date_str)
@@ -62,6 +68,8 @@ def finance_plan_saved_handler(sender, instance, created, **kwargs):
 @receiver(post_save, sender=PaymentRecord)
 def payment_record_saved_handler(sender, instance, created, **kwargs):
     """Trigger collections, merchant, branch, and risk updates on payment events"""
+    if kwargs.get('raw'):
+        return
     date_str = instance.payment_date.strftime('%Y-%m-%d') if getattr(instance, 'payment_date', None) else timezone.now().strftime('%Y-%m-%d')
     safe_delay(update_collection_analytics_task, date_str)
     safe_delay(update_merchant_analytics_task, date_str)
@@ -72,6 +80,8 @@ def payment_record_saved_handler(sender, instance, created, **kwargs):
 @receiver(post_save, sender=EMISchedule)
 def emi_schedule_saved_handler(sender, instance, created, **kwargs):
     """Trigger risk and collection analytics updates on EMI status updates"""
+    if kwargs.get('raw'):
+        return
     date_str = timezone.now().strftime('%Y-%m-%d')
     safe_delay(update_risk_analytics_task, date_str)
     safe_delay(update_collection_analytics_task, date_str)

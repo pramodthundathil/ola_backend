@@ -617,6 +617,10 @@ class FinancePlan(models.Model):
         return self.device_price
 
     def save(self, *args, **kwargs):
+        if kwargs.get('raw'):
+            super().save(*args, **kwargs)
+            return
+
         # Auto-calculate fields before saving
         user = kwargs.pop('user', None)
 
@@ -1256,6 +1260,10 @@ class AccountingCode(models.Model):
     code = models.CharField(max_length=20, unique=True, help_text="Unique account code (e.g. 1100)")
     name = models.CharField(max_length=100, help_text="Account name (e.g. Cash & Bank)")
     category = models.CharField(max_length=100, choices=CATEGORY_CHOICES)
+    sub_type = models.CharField(max_length=100, blank=True, null=True, help_text="Detailed sub-category e.g. CURRENT_ASSET, FIXED_ASSET, COGS, RETAINED_EARNINGS")
+    normal_balance = models.CharField(max_length=10, choices=[('DEBIT', 'Debit'), ('CREDIT', 'Credit')], default='DEBIT')
+    report_mapping = models.CharField(max_length=20, choices=[('PL', 'Profit & Loss'), ('BS', 'Balance Sheet'), ('CASH_FLOW', 'Cash Flow'), ('TAX', 'Tax Report')], default='PL')
+    is_group = models.BooleanField(default=False, help_text="True if this is a parent group account containing sub-accounts")
     parent = models.ForeignKey(
         'self',
         on_delete=models.SET_NULL,
@@ -1316,6 +1324,10 @@ class BankAccount(models.Model):
         ordering = ['account_name']
 
     def save(self, *args, **kwargs):
+        if kwargs.get('raw'):
+            super().save(*args, **kwargs)
+            return
+
         if not self.accounting_code:
             # Auto-generate a corresponding accounting code (Chart of Account) for this bank
             acc_suffix = self.account_number[-4:] if len(self.account_number) >= 4 else self.account_number
@@ -2667,6 +2679,24 @@ class JournalEntry(models.Model):
 
     def __str__(self):
         return f"Journal Entry {self.reference_number} ({self.entry_date})"
+
+
+class FinancialYearClose(models.Model):
+    financial_year = models.CharField(max_length=20, help_text="e.g. FY 2025-2026")
+    start_date = models.DateField()
+    end_date = models.DateField()
+    net_profit = models.DecimalField(max_digits=15, decimal_places=2)
+    closed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    closed_at = models.DateTimeField(auto_now_add=True)
+    journal_entry = models.ForeignKey(JournalEntry, on_delete=models.SET_NULL, null=True, blank=True)
+    notes = models.TextField(blank=True, null=True)
+
+    class Meta:
+        db_table = 'financial_year_closes'
+        ordering = ['-closed_at']
+
+    def __str__(self):
+        return f"Year End Close {self.financial_year} (Net Profit: {self.net_profit})"
 
 
 class RiskTier(models.Model):

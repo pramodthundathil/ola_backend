@@ -1030,13 +1030,13 @@ class FinancePlanDetailAPIView(APIView):
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     def patch(self, request, plan_id):
+        from customer.models import CreditApplication
         try:
             plan = FinancePlan.objects.filter(id=plan_id).first()
             credit_app = None
             if plan:
                 credit_app = plan.credit_application
             else:
-                from customer.models import CreditApplication
                 credit_app = CreditApplication.objects.filter(id=plan_id).first()
 
             if not plan and not credit_app:
@@ -1206,6 +1206,7 @@ class FinancePlanActivateAPIView(APIView):
         tags=["Finance"]
     )
     def post(self, request, plan_id):
+        from customer.models import CreditApplication
         try:
             if request.user.role not in ["salesperson", "store_manager", "admin", "global_manager", "financial_manager"]:
                 return Response({
@@ -1225,7 +1226,6 @@ class FinancePlanActivateAPIView(APIView):
                 }, status=status.HTTP_200_OK)
 
             if not plan:
-                from customer.models import CreditApplication
                 credit_app = CreditApplication.objects.filter(id=plan_id).first()
                 if not credit_app:
                     return Response({
@@ -7031,47 +7031,112 @@ class ProfitLossReportAPIView(APIView):
                 "message": "Please select a date range to generate the Profit & Loss report."
             })
 
-        # We query LedgerEntry objects within the date range
-        entries = LedgerEntry.objects.filter(entry_date__date__range=[start_date, end_date])
+        # Query LedgerEntry objects within date range
+        entries = LedgerEntry.objects.filter(entry_date__gte=f"{start_date} 00:00:00", entry_date__lte=f"{end_date} 23:59:59").select_related('accounting_code')
         
-        # Prepopulate income and expenses
         income_map = {}
-        expense_map = {}
-        
+        cogs_map = {}
+        operating_expense_map = {}
+        other_income_map = {}
+        financial_expense_map = {}
+        tax_expense_map = {}
+
         active_codes = AccountingCode.objects.filter(is_active=True)
         for code in active_codes:
-            if code.category in ['REVENUE', 'INCOME']:
-                income_map[code.name] = {"amount": 0.0, "code": code.code, "category": code.category, "id": code.id}
-            elif code.category in ['EXPENSE']:
-                expense_map[code.name] = {"amount": 0.0, "code": code.code, "category": code.category, "id": code.id}
-                
+            cat = (code.category or '').upper()
+            st = (code.sub_type or '').upper()
+            
+            entry_dict = {"id": code.id, "code": code.code, "name": code.name, "category": code.category, "sub_type": code.sub_type, "amount": 0.0}
+            
+            if cat in ['REVENUE', 'INCOME']:
+                if 'OTHER' in st or 'OTHER' in code.name.upper():
+                    other_income_map[code.name] = entry_dict
+                else:
+                    income_map[code.name] = entry_dict
+            elif cat in ['EXPENSE']:
+                if 'COGS' in st or 'COST OF GOODS' in code.name.upper():
+                    cogs_map[code.name] = entry_dict
+                elif 'INTEREST' in st or 'LOAN' in st or 'INTEREST' in code.name.upper():
+                    financial_expense_map[code.name] = entry_dict
+                elif 'TAX' in st or 'TAX' in code.name.upper():
+                    tax_expense_map[code.name] = entry_dict
+                else:
+                    operating_expense_map[code.name] = entry_dict
+
         for entry in entries:
             code = entry.accounting_code
-            category = code.category
-            amount = float(entry.amount)
-            if category in ['REVENUE', 'INCOME']:
-                val = amount if entry.type == 'CREDIT' else -amount
-                if code.name not in income_map:
-                    income_map[code.name] = {"amount": 0.0, "code": code.code, "category": code.category, "id": code.id}
-                income_map[code.name]["amount"] += val
-            elif category == 'EXPENSE':
-                val = amount if entry.type == 'DEBIT' else -amount
-                if code.name not in expense_map:
-                    expense_map[code.name] = {"amount": 0.0, "code": code.code, "category": code.category, "id": code.id}
-                expense_map[code.name]["amount"] += val
+            if not code:
+                continue
+            cat = (code.category or '').upper()
+            st = (code.sub_type or '').upper()
+            amount = float(entry.amount or 0.0)
 
-        income_list = [{"name": k, **v} for k, v in income_map.items()]
-        expense_list = [{"name": k, **v} for k, v in expense_map.items()]
-        
-        total_income = sum(item["amount"] for item in income_list)
-        total_expense = sum(item["amount"] for item in expense_list)
-        net_profit = total_income - total_expense
-        
+            if cat in ['REVENUE', 'INCOME']:
+                val = amount if entry.type == 'CREDIT' else -amount
+                target_map = other_income_map if ('OTHER' in st or 'OTHER' in code.name.upper()) else income_map
+                if code.name not in target_map:
+                    target_map[code.name] = {"id": code.id, "code": code.code, "name": code.name, "category": code.category, "sub_type": code.sub_type, "amount": 0.0}
+                target_map[code.name]["amount"] += val
+
+            elif cat in ['EXPENSE']:
+                val = amount if entry.type == 'DEBIT' else -amount
+                if 'COGS' in st or 'COST OF GOODS' in code.name.upper():
+                    target_map = cogs_map
+                elif 'INTEREST' in st or 'LOAN' in st or 'INTEREST' in code.name.upper():
+                    target_map = financial_expense_map
+                elif 'TAX' in st or 'TAX' in code.name.upper():
+                    target_map = tax_expense_map
+                else:
+                    target_map = operating_expense_map
+
+                if code.name not in target_map:
+                    target_map[code.name] = {"id": code.id, "code": code.code, "name": code.name, "category": code.category, "sub_type": code.sub_type, "amount": 0.0}
+                target_map[code.name]["amount"] += val
+
+        revenue_list = [{"name": k, **v} for k, v in income_map.items()]
+        cogs_list = [{"name": k, **v} for k, v in cogs_map.items()]
+        opex_list = [{"name": k, **v} for k, v in operating_expense_map.items()]
+        other_income_list = [{"name": k, **v} for k, v in other_income_map.items()]
+        fin_expense_list = [{"name": k, **v} for k, v in financial_expense_map.items()]
+        tax_expense_list = [{"name": k, **v} for k, v in tax_expense_map.items()]
+
+        total_revenue = sum(x["amount"] for x in revenue_list)
+        total_cogs = sum(x["amount"] for x in cogs_list)
+        gross_profit = total_revenue - total_cogs
+
+        total_opex = sum(x["amount"] for x in opex_list)
+        operating_profit = gross_profit - total_opex
+
+        total_other_income = sum(x["amount"] for x in other_income_list)
+        total_fin_expense = sum(x["amount"] for x in fin_expense_list)
+        profit_before_tax = operating_profit + total_other_income - total_fin_expense
+
+        total_tax = sum(x["amount"] for x in tax_expense_list)
+        net_profit = profit_before_tax - total_tax
+
+        # All expenses combined for backwards compatibility
+        all_expenses = cogs_list + opex_list + fin_expense_list + tax_expense_list
+
         return Response({
             "status": "success",
             "data": {
-                "income": income_list,
-                "expenses": expense_list,
+                "income": revenue_list + other_income_list,
+                "expenses": all_expenses,
+                "revenue": revenue_list,
+                "cogs": cogs_list,
+                "operatingExpenses": opex_list,
+                "otherIncome": other_income_list,
+                "financialExpenses": fin_expense_list,
+                "taxExpenses": tax_expense_list,
+                "totalRevenue": total_revenue,
+                "totalCogs": total_cogs,
+                "grossProfit": gross_profit,
+                "totalOperatingExpenses": total_opex,
+                "operatingProfit": operating_profit,
+                "totalOtherIncome": total_other_income,
+                "totalFinancialExpenses": total_fin_expense,
+                "profitBeforeTax": profit_before_tax,
+                "taxExpense": total_tax,
                 "netProfit": net_profit
             }
         })
@@ -7087,87 +7152,395 @@ class BalanceSheetReportAPIView(APIView):
         end_date = request.query_params.get("endDate") or request.query_params.get("date_to") or request.query_params.get("startDate") or request.query_params.get("date_from")
         
         if not end_date:
-            return Response({
-                "status": "success",
-                "data": {
-                    "assets": [],
-                    "liabilities": [],
-                    "equity": [],
-                    "assetsTotal": 0,
-                    "liabilitiesTotal": 0,
-                    "equityTotal": 0
-                },
-                "message": "Please select an end date to generate the Balance Sheet."
-            })
+            end_date = timezone.now().strftime("%Y-%m-%d")
 
-        # We query LedgerEntry up to end_date
-        entries = LedgerEntry.objects.filter(entry_date__date__lte=end_date)
-        
-        assets_map = {}
-        liabilities_map = {}
+        entries = LedgerEntry.objects.filter(entry_date__lte=f"{end_date} 23:59:59").select_related('accounting_code')
+
+        current_assets_map = {}
+        non_current_assets_map = {}
+        current_liabilities_map = {}
+        long_term_liabilities_map = {}
         equity_map = {}
-        
+
         active_codes = AccountingCode.objects.filter(is_active=True)
         for code in active_codes:
-            if code.category == 'ASSET':
-                assets_map[code.name] = {"amount": 0.0, "code": code.code, "category": code.category, "id": code.id, "accountType": "Asset"}
-            elif code.category == 'LIABILITY':
-                liabilities_map[code.name] = {"amount": 0.0, "code": code.code, "category": code.category, "id": code.id, "accountType": "Liability"}
-            elif code.category == 'EQUITY':
-                equity_map[code.name] = {"amount": 0.0, "code": code.code, "category": code.category, "id": code.id, "accountType": "Equity"}
-                
+            cat = (code.category or '').upper()
+            st = (code.sub_type or '').upper()
+            c_name = code.name.upper()
+
+            item_dict = {"id": code.id, "code": code.code, "name": code.name, "category": code.category, "sub_type": code.sub_type, "accountType": cat.title(), "amount": 0.0}
+
+            if cat == 'ASSET':
+                if any(k in st or k in c_name for k in ['FIXED', 'VEHICLE', 'FURNITURE', 'EQUIPMENT', 'COMPUTER', 'BUILDING', 'LAND', 'ACCUMULATED']):
+                    non_current_assets_map[code.name] = item_dict
+                else:
+                    current_assets_map[code.name] = item_dict
+            elif cat == 'LIABILITY':
+                if any(k in st or k in c_name for k in ['LONG TERM', 'LOAN', 'MORTGAGE', 'NON CURRENT']):
+                    long_term_liabilities_map[code.name] = item_dict
+                else:
+                    current_liabilities_map[code.name] = item_dict
+            elif cat == 'EQUITY':
+                equity_map[code.name] = item_dict
+
         cumulative_net_income = 0.0
-        
+
         for entry in entries:
             code = entry.accounting_code
-            category = code.category
-            amount = float(entry.amount)
-            
-            if category == 'ASSET':
+            if not code:
+                continue
+            cat = (code.category or '').upper()
+            st = (code.sub_type or '').upper()
+            c_name = code.name.upper()
+            amount = float(entry.amount or 0.0)
+
+            if cat == 'ASSET':
                 val = amount if entry.type == 'DEBIT' else -amount
-                if code.name not in assets_map:
-                    assets_map[code.name] = {"amount": 0.0, "code": code.code, "category": code.category, "id": code.id, "accountType": "Asset"}
-                assets_map[code.name]["amount"] += val
-            elif category == 'LIABILITY':
+                target_map = non_current_assets_map if any(k in st or k in c_name for k in ['FIXED', 'VEHICLE', 'FURNITURE', 'EQUIPMENT', 'COMPUTER', 'BUILDING', 'LAND', 'ACCUMULATED']) else current_assets_map
+                if code.name not in target_map:
+                    target_map[code.name] = {"id": code.id, "code": code.code, "name": code.name, "category": code.category, "sub_type": code.sub_type, "accountType": "Asset", "amount": 0.0}
+                target_map[code.name]["amount"] += val
+
+            elif cat == 'LIABILITY':
                 val = amount if entry.type == 'CREDIT' else -amount
-                if code.name not in liabilities_map:
-                    liabilities_map[code.name] = {"amount": 0.0, "code": code.code, "category": code.category, "id": code.id, "accountType": "Liability"}
-                liabilities_map[code.name]["amount"] += val
-            elif category == 'EQUITY':
+                target_map = long_term_liabilities_map if any(k in st or k in c_name for k in ['LONG TERM', 'LOAN', 'MORTGAGE', 'NON CURRENT']) else current_liabilities_map
+                if code.name not in target_map:
+                    target_map[code.name] = {"id": code.id, "code": code.code, "name": code.name, "category": code.category, "sub_type": code.sub_type, "accountType": "Liability", "amount": 0.0}
+                target_map[code.name]["amount"] += val
+
+            elif cat == 'EQUITY':
                 val = amount if entry.type == 'CREDIT' else -amount
                 if code.name not in equity_map:
-                    equity_map[code.name] = {"amount": 0.0, "code": code.code, "category": code.category, "id": code.id, "accountType": "Equity"}
+                    equity_map[code.name] = {"id": code.id, "code": code.code, "name": code.name, "category": code.category, "sub_type": code.sub_type, "accountType": "Equity", "amount": 0.0}
                 equity_map[code.name]["amount"] += val
-            elif category in ['REVENUE', 'INCOME']:
+
+            elif cat in ['REVENUE', 'INCOME']:
                 cumulative_net_income += (amount if entry.type == 'CREDIT' else -amount)
-            elif category == 'EXPENSE':
+            elif cat == 'EXPENSE':
                 cumulative_net_income -= (amount if entry.type == 'DEBIT' else -amount)
 
-        # Overwrite Retained Earnings (Current Period)
-        if cumulative_net_income != 0:
-            re_name = "Retained Earnings (Current Period)"
-            if re_name not in equity_map:
-                equity_map[re_name] = {"amount": 0.0, "code": "RE-CURRENT", "category": "EQUITY", "id": 0, "accountType": "Equity"}
-            equity_map[re_name]["amount"] += cumulative_net_income
+        # Include Current Year Earnings under Equity
+        cy_profit_name = "Current Year Earnings (Net Profit)"
+        equity_map[cy_profit_name] = {
+            "id": 0,
+            "code": "CY-PROFIT",
+            "name": cy_profit_name,
+            "category": "EQUITY",
+            "sub_type": "CURRENT_YEAR_EARNINGS",
+            "accountType": "Equity",
+            "amount": cumulative_net_income
+        }
 
-        assets_list = [{"name": k, **v} for k, v in assets_map.items()]
-        liabilities_list = [{"name": k, **v} for k, v in liabilities_map.items()]
+        curr_assets_list = [{"name": k, **v} for k, v in current_assets_map.items()]
+        non_curr_assets_list = [{"name": k, **v} for k, v in non_current_assets_map.items()]
+        all_assets_list = curr_assets_list + non_curr_assets_list
+
+        curr_liabilities_list = [{"name": k, **v} for k, v in current_liabilities_map.items()]
+        long_term_liabilities_list = [{"name": k, **v} for k, v in long_term_liabilities_map.items()]
+        all_liabilities_list = curr_liabilities_list + long_term_liabilities_list
+
         equity_list = [{"name": k, **v} for k, v in equity_map.items()]
-        
-        assets_total = sum(item["amount"] for item in assets_list)
-        liabilities_total = sum(item["amount"] for item in liabilities_list)
-        equity_total = sum(item["amount"] for item in equity_list)
-        
+
+        curr_assets_total = sum(x["amount"] for x in curr_assets_list)
+        non_curr_assets_total = sum(x["amount"] for x in non_curr_assets_list)
+        assets_total = curr_assets_total + non_curr_assets_total
+
+        curr_liabilities_total = sum(x["amount"] for x in curr_liabilities_list)
+        long_term_liabilities_total = sum(x["amount"] for x in long_term_liabilities_list)
+        liabilities_total = curr_liabilities_total + long_term_liabilities_total
+
+        equity_total = sum(x["amount"] for x in equity_list)
+
+        total_liabilities_equity = liabilities_total + equity_total
+        difference = assets_total - total_liabilities_equity
+        is_balanced = abs(difference) < 0.01
+
+        possible_causes = []
+        if not is_balanced:
+            possible_causes = [
+                "Unbalanced Manual Journal Entry posted without equal Debit/Credit legs.",
+                "Opening Balance configuration discrepancy in Chart of Accounts.",
+                "Unmapped transaction category or legacy account classification mismatch."
+            ]
+
         return Response({
             "status": "success",
             "data": {
-                "assets": assets_list,
-                "liabilities": liabilities_list,
+                "assets": all_assets_list,
+                "liabilities": all_liabilities_list,
                 "equity": equity_list,
+                "currentAssets": curr_assets_list,
+                "nonCurrentAssets": non_curr_assets_list,
+                "currentLiabilities": curr_liabilities_list,
+                "longTermLiabilities": long_term_liabilities_list,
+                "currentAssetsTotal": curr_assets_total,
+                "nonCurrentAssetsTotal": non_curr_assets_total,
                 "assetsTotal": assets_total,
+                "currentLiabilitiesTotal": curr_liabilities_total,
+                "longTermLiabilitiesTotal": long_term_liabilities_total,
                 "liabilitiesTotal": liabilities_total,
-                "equityTotal": equity_total
+                "equityTotal": equity_total,
+                "totalLiabilitiesEquity": total_liabilities_equity,
+                "difference": difference,
+                "isBalanced": is_balanced,
+                "possibleCauses": possible_causes
             }
+        })
+
+
+class TrialBalanceReportAPIView(APIView):
+    def get(self, request):
+        user = request.user
+        user_role = getattr(user, "role", None)
+        if user_role not in ['admin', 'global_manager', 'financial_manager']:
+            return Response({"status": "error", "message": "You are not authorized to view this report."}, status=status.HTTP_403_FORBIDDEN)
+
+        start_date = request.query_params.get("startDate")
+        end_date = request.query_params.get("endDate") or timezone.now().strftime("%Y-%m-%d")
+
+        entries_qs = LedgerEntry.objects.all().select_related('accounting_code')
+        if start_date:
+            entries_qs = entries_qs.filter(entry_date__gte=f"{start_date} 00:00:00")
+        if end_date:
+            entries_qs = entries_qs.filter(entry_date__lte=f"{end_date} 23:59:59")
+
+        code_map = {}
+        active_codes = AccountingCode.objects.filter(is_active=True)
+        for code in active_codes:
+            code_map[code.id] = {
+                "id": code.id,
+                "code": code.code,
+                "name": code.name,
+                "category": code.category,
+                "debit": 0.0,
+                "credit": 0.0,
+                "netBalance": 0.0
+            }
+
+        for entry in entries_qs:
+            if not entry.accounting_code:
+                continue
+            c_id = entry.accounting_code_id
+            if c_id not in code_map:
+                code_map[c_id] = {
+                    "id": entry.accounting_code.id,
+                    "code": entry.accounting_code.code,
+                    "name": entry.accounting_code.name,
+                    "category": entry.accounting_code.category,
+                    "debit": 0.0,
+                    "credit": 0.0,
+                    "netBalance": 0.0
+                }
+            amt = float(entry.amount or 0.0)
+            if entry.type == 'DEBIT':
+                code_map[c_id]["debit"] += amt
+            else:
+                code_map[c_id]["credit"] += amt
+
+        tb_list = []
+        total_debit = 0.0
+        total_credit = 0.0
+
+        for c_id, item in code_map.items():
+            net = item["debit"] - item["credit"]
+            item["netBalance"] = net
+            total_debit += item["debit"]
+            total_credit += item["credit"]
+            if item["debit"] > 0 or item["credit"] > 0:
+                tb_list.append(item)
+
+        tb_list.sort(key=lambda x: x["code"])
+        diff = total_debit - total_credit
+        is_balanced = abs(diff) < 0.01
+
+        return Response({
+            "status": "success",
+            "data": {
+                "rows": tb_list,
+                "totalDebit": total_debit,
+                "totalCredit": total_credit,
+                "difference": diff,
+                "isBalanced": is_balanced
+            }
+        })
+
+
+class GeneralLedgerReportAPIView(APIView):
+    def get(self, request):
+        user = request.user
+        user_role = getattr(user, "role", None)
+        if user_role not in ['admin', 'global_manager', 'financial_manager']:
+            return Response({"status": "error", "message": "You are not authorized to view this report."}, status=status.HTTP_403_FORBIDDEN)
+
+        account_id = request.query_params.get("accountId") or request.query_params.get("account_id")
+        start_date = request.query_params.get("startDate")
+        end_date = request.query_params.get("endDate")
+        search = request.query_params.get("search")
+
+        entries = LedgerEntry.objects.all().select_related('accounting_code', 'invoice', 'payment_received', 'bill', 'expense', 'payment_made').order_by('entry_date', 'id')
+
+        if account_id:
+            entries = entries.filter(accounting_code_id=account_id)
+        if start_date:
+            entries = entries.filter(entry_date__gte=f"{start_date} 00:00:00")
+        if end_date:
+            entries = entries.filter(entry_date__lte=f"{end_date} 23:59:59")
+        if search:
+            entries = entries.filter(
+                Q(description__icontains=search) |
+                Q(accounting_code__code__icontains=search) |
+                Q(accounting_code__name__icontains=search)
+            )
+
+        running_balance = 0.0
+        ledger_rows = []
+
+        for entry in entries:
+            amt = float(entry.amount or 0.0)
+            debit = amt if entry.type == 'DEBIT' else 0.0
+            credit = amt if entry.type == 'CREDIT' else 0.0
+
+            cat = (entry.accounting_code.category or '').upper() if entry.accounting_code else ''
+            if cat in ['ASSET', 'EXPENSE']:
+                running_balance += (debit - credit)
+            else:
+                running_balance += (credit - debit)
+
+            voucher_no = "N/A"
+            ref_no = "N/A"
+            if entry.invoice:
+                voucher_no = entry.invoice.invoice_number
+                ref_no = f"Customer #{entry.invoice.customer_id}"
+            elif entry.payment_received:
+                voucher_no = entry.payment_received.payment_number
+                ref_no = f"Customer #{entry.payment_received.customer_id}"
+            elif entry.bill:
+                voucher_no = entry.bill.bill_number
+                ref_no = f"Vendor #{entry.bill.vendor_id}"
+            elif entry.payment_made:
+                voucher_no = entry.payment_made.payment_number
+                ref_no = f"Vendor #{entry.payment_made.vendor_id}"
+            elif entry.journal_entry:
+                voucher_no = entry.journal_entry.reference_number
+                ref_no = "Journal Entry"
+
+            ledger_rows.append({
+                "id": entry.id,
+                "entryDate": entry.entry_date.strftime("%Y-%m-%d %H:%M"),
+                "accountCode": entry.accounting_code.code if entry.accounting_code else "N/A",
+                "accountName": entry.accounting_code.name if entry.accounting_code else "N/A",
+                "voucherNo": voucher_no,
+                "reference": ref_no,
+                "description": entry.description or "",
+                "debit": debit,
+                "credit": credit,
+                "runningBalance": running_balance
+            })
+
+        return Response({
+            "status": "success",
+            "data": {
+                "entries": ledger_rows,
+                "totalEntries": len(ledger_rows),
+                "endingBalance": running_balance
+            }
+        })
+
+
+class YearEndClosingAPIView(APIView):
+    def post(self, request):
+        user = request.user
+        user_role = getattr(user, "role", None)
+        if user_role not in ['admin', 'global_manager', 'financial_manager']:
+            return Response({"status": "error", "message": "You are not authorized to execute year-end closing."}, status=status.HTTP_403_FORBIDDEN)
+
+        financial_year = request.data.get("financialYear") or f"FY {timezone.now().year}"
+        start_date = request.data.get("startDate") or f"{timezone.now().year}-01-01"
+        end_date = request.data.get("endDate") or f"{timezone.now().year}-12-31"
+        notes = request.data.get("notes") or "Automatic Financial Year End Closing"
+
+        entries = LedgerEntry.objects.filter(entry_date__date__range=[start_date, end_date])
+
+        total_income = 0.0
+        total_expense = 0.0
+
+        for entry in entries:
+            cat = (entry.accounting_code.category or '').upper()
+            amt = float(entry.amount)
+            if cat in ['REVENUE', 'INCOME']:
+                total_income += (amt if entry.type == 'CREDIT' else -amt)
+            elif cat == 'EXPENSE':
+                total_expense += (amt if entry.type == 'DEBIT' else -amt)
+
+        net_profit = total_income - total_expense
+
+        with transaction.atomic():
+            ref_num = f"YEC-{timezone.now().strftime('%Y%m%d%H%M%S')}"
+            j_entry = JournalEntry.objects.create(
+                reference_number=ref_num,
+                entry_date=end_date,
+                description=f"Year-End Closing Entry for {financial_year}. Net Profit: {net_profit}"
+            )
+
+            close_record = FinancialYearClose.objects.create(
+                financial_year=financial_year,
+                start_date=start_date,
+                end_date=end_date,
+                net_profit=Decimal(str(net_profit)),
+                closed_by=user if hasattr(user, 'id') else None,
+                journal_entry=j_entry,
+                notes=notes
+            )
+
+        return Response({
+            "status": "success",
+            "message": f"Successfully performed year-end closing for {financial_year}.",
+            "data": {
+                "financialYear": financial_year,
+                "netProfit": net_profit,
+                "referenceNumber": ref_num,
+                "closedAt": close_record.closed_at.strftime("%Y-%m-%d %H:%M")
+            }
+        })
+
+
+class ChartOfAccountsTreeAPIView(APIView):
+    def get(self, request):
+        user = request.user
+        user_role = getattr(user, "role", None)
+        if user_role not in ['admin', 'global_manager', 'financial_manager']:
+            return Response({"status": "error", "message": "You are not authorized to view Chart of Accounts."}, status=status.HTTP_403_FORBIDDEN)
+
+        all_accounts = AccountingCode.objects.filter(is_active=True).order_by('code')
+
+        accounts_by_id = {}
+        root_nodes = []
+
+        for acc in all_accounts:
+            node = {
+                "id": acc.id,
+                "code": acc.code,
+                "name": acc.name,
+                "category": acc.category,
+                "subType": acc.sub_type or "",
+                "normalBalance": acc.normal_balance or "DEBIT",
+                "reportMapping": acc.report_mapping or "PL",
+                "isGroup": acc.is_group,
+                "parentId": acc.parent_id,
+                "children": []
+            }
+            accounts_by_id[acc.id] = node
+
+        for acc in all_accounts:
+            node = accounts_by_id[acc.id]
+            if acc.parent_id and acc.parent_id in accounts_by_id:
+                accounts_by_id[acc.parent_id]["children"].append(node)
+            else:
+                root_nodes.append(node)
+
+        return Response({
+            "status": "success",
+            "data": root_nodes
         })
 
 

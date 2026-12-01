@@ -7,6 +7,7 @@ from django.conf.urls.static import static
 from rest_framework import permissions
 from drf_yasg.views import get_schema_view
 from drf_yasg import openapi
+from customer_device.views import TrustonicInventoryUploadAPIView
 
 
 # Swagger Configuration
@@ -65,6 +66,7 @@ urlpatterns = [
     
     # API v1
     path('api/v1/', include('finance.punto_pago_urls')),
+    path('api/v1/inventory/upload/', TrustonicInventoryUploadAPIView.as_view(), name='api-v1-inventory-upload'),
     path('v1/users/', include('home.urls')),
     path('token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
     # path('api/v1/applications/', include('applications.urls')),
@@ -73,6 +75,7 @@ urlpatterns = [
     path('v2/store/', include('store.urls')),
     path('v2/finance/', include('finance.urls')),
     path("device/enrolment/",include('customer_device.urls')),
+    path('api/yappy/', include('yappy.urls')),
     path('analytics/', include('analytics.urls')),
     # path('api/v1/reports/', include('reports.urls')),
 ]

@@ -133,6 +133,7 @@ class DeviceEnrollmentSerializer(serializers.ModelSerializer):
     )
     
     # Status indicators
+    upload_id = serializers.SerializerMethodField()
     can_be_locked = serializers.SerializerMethodField()
     enrollment_days_ago = serializers.SerializerMethodField()
     
@@ -143,6 +144,7 @@ class DeviceEnrollmentSerializer(serializers.ModelSerializer):
             'customer_id',
             'customer_name',
             'customer_document',
+            'upload_id',
             'customer_phone',
             'finance_plan_id',
             'finance_plan_status',
@@ -212,6 +214,13 @@ class DeviceEnrollmentSerializer(serializers.ModelSerializer):
             from django.utils import timezone
             delta = timezone.now() - obj.created_at
             return delta.days
+        return None
+
+    def get_upload_id(self, obj):
+        from .models import TrustonicUploadDeviceItem
+        item = TrustonicUploadDeviceItem.objects.filter(device_uid=obj.imei).first()
+        if item:
+            return item.upload_id
         return None
 
 

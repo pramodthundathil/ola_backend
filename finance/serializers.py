@@ -971,3 +971,18 @@ class UncategorizedBankEntrySerializer(serializers.ModelSerializer):
     class Meta:
         model = UncategorizedBankEntry
         fields = '__all__'
+
+
+from .models import FinancialYearClose
+
+class FinancialYearCloseSerializer(serializers.ModelSerializer):
+    closed_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = FinancialYearClose
+        fields = '__all__'
+
+    def get_closed_by_name(self, obj):
+        if obj.closed_by:
+            return f"{obj.closed_by.first_name} {obj.closed_by.last_name}".strip() or obj.closed_by.username
+        return "System"

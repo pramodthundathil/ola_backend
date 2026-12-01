@@ -43,6 +43,8 @@ def seed_default_accounting_codes():
 
 @receiver(post_save, sender=FinancePlan)
 def create_emi_schedule(sender, instance, created, **kwargs):
+    if kwargs.get('raw'):
+        return
     if not created and instance.status != "DRAFT":
         return
 
@@ -75,6 +77,8 @@ def create_emi_schedule(sender, instance, created, **kwargs):
 
 @receiver(post_save, sender='store.Store')
 def create_store_vendor(sender, instance, created, **kwargs):
+    if kwargs.get('raw'):
+        return
     if created:
         from finance.models import Vendor
         vendor_name = instance.name
@@ -106,6 +110,8 @@ from django.db.models.signals import post_save, post_delete
 
 @receiver(post_save, sender='finance.LedgerEntry')
 def update_bank_balance_on_ledger_save(sender, instance, **kwargs):
+    if kwargs.get('raw'):
+        return
     from finance.models import BankAccount
     if instance.accounting_code:
         bank_accounts = BankAccount.objects.filter(accounting_code=instance.accounting_code)

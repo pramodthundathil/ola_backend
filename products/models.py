@@ -121,6 +121,8 @@ class ProductCategory(models.Model):
         return self.name
     
     def save(self, *args, **kwargs):
+        if kwargs.get('raw'):
+            return super().save(*args, **kwargs)
         if not self.slug:
             self.slug = slugify(self.name)
         super().save(*args, **kwargs)
@@ -252,6 +254,8 @@ class Brand(models.Model):
         return f"{self.category.name} - {self.name}"
     
     def save(self, *args, **kwargs):
+        if kwargs.get('raw'):
+            return super().save(*args, **kwargs)
         if not self.slug:
             self.slug = slugify(f"{self.category.name}-{self.name}")
         super().save(*args, **kwargs)
@@ -598,6 +602,8 @@ class ProductModel(models.Model):
         return f"{self.brand.name} {self.model_name}{spec_str} - {self.ola_code}"
     
     def save(self, *args, **kwargs):
+        if kwargs.get('raw'):
+            return super().save(*args, **kwargs)
         # Auto-generate OLA code if not set
         if not self.ola_code:
             self.ola_code = self.generate_ola_code()
@@ -755,6 +761,8 @@ class ProductImage(models.Model):
         return f"{self.product.ola_code} - {self.image_type} (Order: {self.display_order})"
     
     def save(self, *args, **kwargs):
+        if kwargs.get('raw'):
+            return super().save(*args, **kwargs)
         # Set alt text from caption if not provided
         if not self.alt_text and self.caption:
             self.alt_text = self.caption

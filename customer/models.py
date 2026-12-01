@@ -428,6 +428,8 @@ class CreditScore(models.Model):
         return f"Credit Score for {self.customer.document_number} - {self.final_credit_status}"
     
     def save(self, *args, **kwargs):
+        if kwargs.get('raw'):
+            return super().save(*args, **kwargs)
         # Set score validity for 30 days if not set
         if not self.score_valid_until:
             self.score_valid_until = timezone.now() + timedelta(days=30)
@@ -551,6 +553,10 @@ class CreditConfig(models.Model):
             )
 
     def save(self, *args, **kwargs):
+        if kwargs.get('raw'):
+            super().save(*args, **kwargs)
+            return
+
         # Only one config allowed
         if not self.pk and CreditConfig.objects.exists():
             raise ValidationError("Only one CreditConfig row is allowed.")
@@ -752,6 +758,8 @@ class CreditApplication(models.Model):
         return f"Application {self.id} - {self.customer.document_number} - {self.status}"
     
     def save(self, *args, **kwargs):
+        if kwargs.get('raw'):
+            return super().save(*args, **kwargs)
         # Set expiration date (2 days from creation)
         if not self.expires_at:
             self.expires_at = timezone.now() + timedelta(days=2)
@@ -1033,6 +1041,8 @@ class CustomerIncomeFile(models.Model):
         return f"Income Sheet - {self.uploaded_at.strftime('%Y-%m-%d %H:%M:%S')}"
 
     def save(self, *args, **kwargs):
+        if kwargs.get('raw'):
+            return super().save(*args, **kwargs)
         # ✅ Force file name to be 'income.xlsx'
         self.file.name = os.path.join('customer/income_sheets', 'income.xlsx')
 

@@ -463,20 +463,19 @@ class ProductModelListCreateView(APIView):
         
         # Filter products based on store availability for store roles
         user = request.user
-        if user.is_authenticated and user.role in ['salesperson', 'sales_advisor', 'store_manager']:
+        if user.is_authenticated and user.role in ['salesperson', 'sales_advisor', 'store_manager', 'seller_portal', 'seller']:
             from store.models import Store, StoreProductAvailability
             store = None
             if user.role == 'store_manager':
                 store = Store.objects.filter(store_manager=user).first()
-            else:
-                store = user.store
+            if not store:
+                store = getattr(user, 'store', None)
             
             if store and not store.avail_all_models:
-                available_product_ids = StoreProductAvailability.objects.filter(
-                    store=store,
-                    in_stock=True
-                ).values_list('product_model_id', flat=True)
-                products = products.filter(id__in=available_product_ids)
+                avail_qs = StoreProductAvailability.objects.filter(store=store)
+                if avail_qs.exists():
+                    available_product_ids = avail_qs.values_list('product_model_id', flat=True)
+                    products = products.filter(id__in=available_product_ids)
 
         paginator =ProductPagination()
         result_page = paginator.paginate_queryset(products, request)

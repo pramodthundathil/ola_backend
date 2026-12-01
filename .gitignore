@@ -31,3 +31,6 @@ yarn-error.log*
 .env
 .DS_Store
 Thumbs.db
+data2.json
+data_new.json
+data_cleaned.json

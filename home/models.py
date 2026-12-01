@@ -305,6 +305,10 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
         """
         Override save to auto-generate username from email if not provided.
         """
+        if kwargs.get('raw'):
+            super().save(*args, **kwargs)
+            return
+
         if not self.username:
             base_username = self.email.split('@')[0]
             username = base_username

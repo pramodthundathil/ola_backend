@@ -334,6 +334,10 @@ class Store(models.Model):
 
     def save(self, *args, **kwargs):
         """Override save to update store_manager's store_id and auto-generate accounting code."""
+        if kwargs.get('raw'):
+            super().save(*args, **kwargs)
+            return
+
         if not self.code:
             self.code = self.generate_unique_code()
             
