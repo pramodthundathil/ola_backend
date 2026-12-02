@@ -428,3 +428,183 @@ class TestDraftAndActivePlanLogic:
         enrollment = DeviceEnrollmentCustomer.objects.get(finance_plan=plan)
         assert enrollment.imei == "555556666677777"
         assert enrollment.locking_system == "KNOX"
+
+    def test_salesperson_isolation_and_portal_visibility(self, setup_data):
+        """
+        Ensure a second salesperson does not hijack another salesperson's draft
+        and sees applications where they are sales_person or finance_plan.created_by.
+        """
+        salesperson_b = User.objects.create_user(
+            email="salesperson_b@example.com",
+            password="password123",
+            role="salesperson",
+        )
+        client_b = APIClient()
+        client_b.force_authenticate(user=salesperson_b)
+
+        # 1. Lookup existing customer who has a PENDING_APPROVAL app owned by setup_data["user"]
+        lookup_url = reverse("customer-manage")
+        res = client_b.post(lookup_url, {
+            "document_type": "PANAMA_ID",
+            "document_number": "8-999-999",
+        }, format="json")
+        assert res.status_code == status.HTTP_200_OK
+        assert res.data["application_id"] is None
+        assert res.data["current_step"] == 0
+
+        # 2. Calling auto-plan as salesperson B creates a separate application owned by B
+        auto_plan_url = reverse("finance-auto-plan")
+        res_auto = client_b.post(auto_plan_url, {
+            "customer_id": setup_data["customer"].id,
+        }, format="json")
+        assert res_auto.status_code == status.HTTP_201_CREATED
+        new_app_id = res_auto.data["data"]["credit_application_id"]
+        assert new_app_id != setup_data["credit_app"].id
+
+        new_app = CreditApplication.objects.get(id=new_app_id)
+        assert new_app.sales_person == salesperson_b
+
+        # 3. Salesperson B sees their application on GET /v1/customer/manage/
+        res_list = client_b.get(lookup_url)
+        assert res_list.status_code == status.HTTP_200_OK
+        assert res_list.data["data"]["count"] == 1
+        assert res_list.data["data"]["results"][0]["latest_application_id"] == new_app_id
+
+        # 4. Also if a FinancePlan has created_by=salesperson_c while credit_app.sales_person differs,
+        # salesperson_c still sees it on GET /v1/customer/manage/
+        salesperson_c = User.objects.create_user(
+            email="salesperson_c@example.com",
+            password="password123",
+            role="salesperson",
+        )
+        FinancePlan.objects.create(
+            credit_application=new_app,
+            credit_score=setup_data["customer"].credit_scores.first(),
+            apc_score=600,
+            risk_tier="TIER_A",
+            device_price=Decimal("500.00"),
+            actual_down_payment=Decimal("100.00"),
+            selected_term=6,
+            installment_frequency_days=30,
+            monthly_installment=Decimal("70.00"),
+            total_amount_payable=Decimal("520.00"),
+            customer_monthly_income=Decimal("1500.00"),
+            payment_capacity_factor=Decimal("0.20"),
+            maximum_allowed_installment=Decimal("300.00"),
+            minimum_down_payment_percentage=Decimal("20.00"),
+            amount_to_finance=Decimal("400.00"),
+            created_by=salesperson_c,
+            status="ACTIVE",
+        )
+        client_c = APIClient()
+        client_c.force_authenticate(user=salesperson_c)
+        res_list_c = client_c.get(lookup_url)
+        assert res_list_c.status_code == status.HTTP_200_OK
+        assert res_list_c.data["data"]["count"] == 1
+
+    @patch('customer.sms_utils.send_sms')
+    @patch('django.core.mail.EmailMessage.send')
+    def test_store_stock_deduction_and_availability(self, mock_email_send, mock_send_sms, setup_data):
+        from products.models import ProductCategory, Brand, ProductModel
+        from store.models import Region, Province, District, Store, StoreProductAvailability
+
+        region = Region.objects.create(name="Panama", code="REG-PA")
+        province = Province.objects.create(name="Panama Prov", code="PRV-PA", region=region)
+        district = District.objects.create(name="Panama Dist", code="DST-PA", province=province)
+        store = Store.objects.create(
+            name="Test Store Max",
+            code="STR-MAX-1",
+            region=region,
+            province=province,
+            district=district,
+            ruc="RUC-123456-1",
+            avail_all_models=False,
+        )
+        user = setup_data["user"]
+        user.store = store
+        user.save(update_fields=["store"])
+
+        cat = ProductCategory.objects.create(name="Smartphones")
+        brand = Brand.objects.create(name="Apple", category=cat)
+        device = ProductModel.objects.create(
+            brand=brand,
+            model_name="iphone 70",
+            suggested_price=Decimal("560.00"),
+            minimum_price_to_sell=Decimal("500.00"),
+            maximum_price=Decimal("560.00"),
+        )
+        avail = StoreProductAvailability.objects.create(
+            store=store,
+            product_model=device,
+            in_stock=True,
+            stock_qty=1,
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=user)
+
+        # Device is listed while stock_qty > 0
+        models_url = reverse("product-model")
+        res_models = client.get(models_url)
+        assert res_models.status_code == status.HTTP_200_OK
+        assert len(res_models.data["results"]) == 1
+
+        credit_app = setup_data["credit_app"]
+        credit_app.device = device
+        credit_app.device_price = Decimal("560.00")
+        credit_app.initial_payment = Decimal("112.00")
+        credit_app.number_of_installments = 6
+        credit_app.installment_frequency_days = 30
+        credit_app.amount_to_finance = Decimal("448.00")
+        credit_app.save()
+
+        plan = FinancePlan.objects.create(
+            credit_application=credit_app,
+            credit_score=credit_app.customer.credit_scores.first(),
+            apc_score=600,
+            risk_tier="TIER_A",
+            device=device,
+            device_price=Decimal("560.00"),
+            actual_down_payment=Decimal("112.00"),
+            selected_term=6,
+            installment_frequency_days=30,
+            monthly_installment=Decimal("89.60"),
+            total_amount_payable=Decimal("537.60"),
+            customer_monthly_income=Decimal("1500.00"),
+            payment_capacity_factor=Decimal("0.20"),
+            maximum_allowed_installment=Decimal("300.00"),
+            minimum_down_payment_percentage=Decimal("20.00"),
+            amount_to_finance=Decimal("448.00"),
+            created_by=user,
+            store=store,
+            status="DRAFT",
+        )
+
+        # Activate plan -> stock_qty should decrement 1 -> 0 and in_stock -> False
+        activate_url = reverse("finance-plan-activate", kwargs={"plan_id": plan.id})
+        res_act = client.post(activate_url)
+        assert res_act.status_code == status.HTTP_200_OK
+
+        avail.refresh_from_db()
+        assert avail.stock_qty == 0
+        assert avail.in_stock is False
+
+        # Re-activating idempotently does not fail or double-deduct
+        res_act_again = client.post(activate_url)
+        assert res_act_again.status_code == status.HTTP_200_OK
+        avail.refresh_from_db()
+        assert avail.stock_qty == 0
+
+        # Product model listing now excludes the out-of-stock device
+        res_models_after = client.get(models_url)
+        assert res_models_after.status_code == status.HTTP_200_OK
+        assert len(res_models_after.data["results"]) == 0
+
+        # Trying to create a new finance plan for the out-of-stock device returns 400
+        res_fp = client.post(reverse("finance-plan-list"), {
+            "temp_plan_id": setup_data["auto_plan"].id,
+            "device": device.id,
+            "actual_down_payment": "112.00",
+            "choosed_allowed_plans": {"selected_term": 6, "installment_frequency_days": 30},
+        }, format="json")
+        assert res_fp.status_code == status.HTTP_400_BAD_REQUEST

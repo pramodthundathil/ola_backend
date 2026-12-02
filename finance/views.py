@@ -182,11 +182,14 @@ class AutoFinancePlanView(APIView):
             apc_score = credit_score.apc_score
 
             # -------Get or create an active credit application-------------
-            credit_app = (
-                CreditApplication.objects.filter(
-                    customer=customer, status__in=["PENDING_APPROVAL", "PRE_QUALIFIED"]
-                ).order_by("-created_at").first()
-            )
+            app_qs = CreditApplication.objects.filter(
+                customer=customer, status__in=["PENDING_APPROVAL", "PRE_QUALIFIED"]
+            ).order_by("-created_at")
+            if getattr(request.user, "role", None) == "salesperson":
+                app_qs = app_qs.filter(
+                    Q(sales_person=request.user) | Q(sales_person__isnull=True)
+                )
+            credit_app = app_qs.first()
             if not credit_app:
                 credit_app = CreditApplication.objects.create(
                     customer=customer,
@@ -487,6 +490,21 @@ class FinancePlanAPIView(APIView):
                     "message": "AutoFinancePlan not found."
                 }, status=status.HTTP_404_NOT_FOUND)
 
+            user_store = _resolve_user_store(request.user)
+            if user_store and device and not user_store.avail_all_models:
+                from store.models import StoreProductAvailability
+                in_stock_avail = StoreProductAvailability.objects.filter(
+                    store=user_store,
+                    product_model=device,
+                    in_stock=True,
+                    stock_qty__gt=0
+                ).exists()
+                if not in_stock_avail:
+                    return Response({
+                        "status": "error",
+                        "message": "Selected device is out of stock at your store."
+                    }, status=status.HTTP_400_BAD_REQUEST)
+
             # Save IMEI number to CreditApplication (skip placeholder "000000000000000")
             imei = data.get("imei")
             if imei and imei != "000000000000000":
@@ -538,7 +556,7 @@ class FinancePlanAPIView(APIView):
                 "installment_to_income_ratio": Decimal("0.00"),
             }            
             finance_plan_data["created_by"] = request.user
-            finance_plan_data["store"] = getattr(request.user, "store", None)           
+            finance_plan_data["store"] = _resolve_user_store(request.user)           
 
             # Save selected term and details directly to CreditApplication
             credit_app = finance_plan.credit_application
@@ -1109,7 +1127,7 @@ class FinancePlanDetailAPIView(APIView):
                     if not FinancePlan.objects.filter(id=plan_obj.id).exists():
                         plan_obj.status = "DRAFT"
                         plan_obj.created_by = request.user
-                        plan_obj.store = getattr(request.user, "store", None)
+                        plan_obj.store = _resolve_user_store(request.user)
                         plan_obj.save(force_insert=True)
                         plan = plan_obj
                     
@@ -1193,6 +1211,41 @@ class FinancePlanDetailAPIView(APIView):
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+def _resolve_user_store(user):
+    """Resolve the Store assigned to a salesperson or store_manager."""
+    if not user or not user.is_authenticated:
+        return None
+    store = getattr(user, "store", None)
+    if not store and getattr(user, "role", None) == "store_manager":
+        store = Store.objects.filter(store_manager=user).first()
+    return store
+
+
+def _deduct_store_stock(store, device):
+    """
+    Atomically validate availability and decrement store stock by 1 unit on activation.
+    Returns (ok, error_message).
+    """
+    if not store or not device:
+        return True, None
+    from store.models import StoreProductAvailability
+    avail = (
+        StoreProductAvailability.objects
+        .select_for_update()
+        .filter(store=store, product_model=device)
+        .first()
+    )
+    if not store.avail_all_models:
+        if not avail or not avail.in_stock or avail.stock_qty <= 0:
+            return False, "Selected device is out of stock at this store."
+    if avail and avail.stock_qty > 0:
+        avail.stock_qty -= 1
+        if avail.stock_qty == 0:
+            avail.in_stock = False
+        avail.save(update_fields=["stock_qty", "in_stock", "updated_at"])
+    return True, None
+
+
 class FinancePlanActivateAPIView(APIView):
     """
     POST: Activates a DRAFT FinancePlan, generating invoices and double-entry ledger entries.
@@ -1213,112 +1266,140 @@ class FinancePlanActivateAPIView(APIView):
                     "message": "Permission denied."
                 }, status=status.HTTP_403_FORBIDDEN)
 
-            plan = FinancePlan.objects.filter(credit_application_id=plan_id).first()
-            if not plan:
-                plan = FinancePlan.objects.filter(id=plan_id).first()
+            with transaction.atomic():
+                plan = FinancePlan.objects.select_for_update().filter(credit_application_id=plan_id).first()
+                if not plan:
+                    plan = FinancePlan.objects.select_for_update().filter(id=plan_id).first()
 
-            if plan and plan.status == "ACTIVE":
-                return Response({
-                    "status": "success",
-                    "message": "Finance Plan is already active.",
-                    "data": FinancePlanSerializer(plan).data
-                }, status=status.HTTP_200_OK)
-
-            if not plan:
-                from customer.models import CreditApplication
-                credit_app = CreditApplication.objects.filter(id=plan_id).first()
-                if not credit_app:
+                if plan and plan.status == "ACTIVE":
                     return Response({
-                        "status": "error",
-                        "message": f"Credit Application / Finance Plan with ID={plan_id} not found."
-                    }, status=status.HTTP_404_NOT_FOUND)
+                        "status": "success",
+                        "message": "Finance Plan is already active.",
+                        "data": FinancePlanSerializer(plan).data
+                    }, status=status.HTTP_200_OK)
 
-                # Check if a FinancePlan already exists for this credit_app
-                plan = FinancePlan.objects.filter(credit_application=credit_app).first()
-                if plan:
-                    # Update existing plan
-                    plan.device = credit_app.device
-                    plan.device_price = credit_app.device_price or Decimal("0.00")
-                    plan.actual_down_payment = credit_app.initial_payment or Decimal("0.00")
-                    plan.selected_term = credit_app.number_of_installments or 6
-                    plan.installment_frequency_days = credit_app.installment_frequency_days or 30
-                    plan.status = "ACTIVE"
-                    plan.save()
-                    
-                    from finance.decision_engine import DecisionEngine
-                    engine = DecisionEngine(plan)
-                    plan = engine.run()
-                    plan.status = "ACTIVE"
-                    plan.save()
-                else:
-                    # Fetch AutoFinancePlan
-                    from finance.models import AutoFinancePlan
-                    latest_auto_plan = AutoFinancePlan.objects.filter(credit_application=credit_app).order_by("-id").first()
-                    if not latest_auto_plan:
+                user_store = _resolve_user_store(request.user)
+
+                if not plan:
+                    from customer.models import CreditApplication
+                    credit_app = CreditApplication.objects.filter(id=plan_id).first()
+                    if not credit_app:
                         return Response({
                             "status": "error",
-                            "message": "Pre-qualified Auto Finance Plan not found."
-                        }, status=status.HTTP_400_BAD_REQUEST)
+                            "message": f"Credit Application / Finance Plan with ID={plan_id} not found."
+                        }, status=status.HTTP_404_NOT_FOUND)
 
-                    # Create the FinancePlan directly in ACTIVE status
-                    from finance.decision_engine import DecisionEngine
-                    plan = FinancePlan.objects.create(
-                        credit_application=credit_app,
-                        credit_score=latest_auto_plan.credit_score,
-                        apc_score=latest_auto_plan.apc_score,
-                        risk_tier=latest_auto_plan.risk_tier or "TIER_A",
-                        customer_monthly_income=3000,
-                        payment_capacity_factor=latest_auto_plan.payment_capacity_factor or Decimal("0.20"),
-                        maximum_allowed_installment=latest_auto_plan.maximum_allowed_installment or Decimal("0.00"),
-                        minimum_down_payment_percentage=latest_auto_plan.minimum_down_payment_percentage or Decimal("0.00"),
-                        
-                        device=credit_app.device,
-                        device_price=credit_app.device_price or Decimal("0.00"),
-                        actual_down_payment=credit_app.initial_payment or Decimal("0.00"),
-                        selected_term=credit_app.number_of_installments or 6,
-                        installment_frequency_days=credit_app.installment_frequency_days or 30,
-                        status="ACTIVE",
-                        
-                        down_payment_percentage=Decimal("0.00"),
-                        amount_to_finance=credit_app.amount_to_finance or Decimal("0.00"),
-                        monthly_installment=credit_app.installment_amount or Decimal("0.00"),
-                        total_amount_payable=credit_app.total_amount or Decimal("0.00"),
-                        installment_to_income_ratio=Decimal("0.00"),
-                        created_by=request.user,
-                        store=getattr(request.user, "store", None),
-                    )
-                    
-                    engine = DecisionEngine(plan)
-                    plan = engine.run()
+                    # Check if a FinancePlan already exists for this credit_app
+                    plan = FinancePlan.objects.select_for_update().filter(credit_application=credit_app).first()
+                    if plan:
+                        if plan.status == "ACTIVE":
+                            return Response({
+                                "status": "success",
+                                "message": "Finance Plan is already active.",
+                                "data": FinancePlanSerializer(plan).data
+                            }, status=status.HTTP_200_OK)
+                        # Update existing plan
+                        plan.device = credit_app.device
+                        plan.device_price = credit_app.device_price or Decimal("0.00")
+                        plan.actual_down_payment = credit_app.initial_payment or Decimal("0.00")
+                        plan.selected_term = credit_app.number_of_installments or 6
+                        plan.installment_frequency_days = credit_app.installment_frequency_days or 30
+                        if not plan.store:
+                            plan.store = user_store or (getattr(credit_app.sales_person, "store", None) if credit_app.sales_person else None)
+                        plan.status = "ACTIVE"
+                        plan.save()
+
+                        from finance.decision_engine import DecisionEngine
+                        engine = DecisionEngine(plan)
+                        plan = engine.run()
+                        plan.status = "ACTIVE"
+                        plan.save()
+                    else:
+                        # Fetch AutoFinancePlan
+                        from finance.models import AutoFinancePlan
+                        latest_auto_plan = AutoFinancePlan.objects.filter(credit_application=credit_app).order_by("-id").first()
+                        if not latest_auto_plan:
+                            return Response({
+                                "status": "error",
+                                "message": "Pre-qualified Auto Finance Plan not found."
+                            }, status=status.HTTP_400_BAD_REQUEST)
+
+                        # Create the FinancePlan directly in ACTIVE status
+                        from finance.decision_engine import DecisionEngine
+                        plan_store = user_store or (getattr(credit_app.sales_person, "store", None) if credit_app.sales_person else None)
+                        plan = FinancePlan.objects.create(
+                            credit_application=credit_app,
+                            credit_score=latest_auto_plan.credit_score,
+                            apc_score=latest_auto_plan.apc_score,
+                            risk_tier=latest_auto_plan.risk_tier or "TIER_A",
+                            customer_monthly_income=3000,
+                            payment_capacity_factor=latest_auto_plan.payment_capacity_factor or Decimal("0.20"),
+                            maximum_allowed_installment=latest_auto_plan.maximum_allowed_installment or Decimal("0.00"),
+                            minimum_down_payment_percentage=latest_auto_plan.minimum_down_payment_percentage or Decimal("0.00"),
+
+                            device=credit_app.device,
+                            device_price=credit_app.device_price or Decimal("0.00"),
+                            actual_down_payment=credit_app.initial_payment or Decimal("0.00"),
+                            selected_term=credit_app.number_of_installments or 6,
+                            installment_frequency_days=credit_app.installment_frequency_days or 30,
+                            status="ACTIVE",
+
+                            down_payment_percentage=Decimal("0.00"),
+                            amount_to_finance=credit_app.amount_to_finance or Decimal("0.00"),
+                            monthly_installment=credit_app.installment_amount or Decimal("0.00"),
+                            total_amount_payable=credit_app.total_amount or Decimal("0.00"),
+                            installment_to_income_ratio=Decimal("0.00"),
+                            created_by=request.user,
+                            store=plan_store,
+                        )
+
+                        engine = DecisionEngine(plan)
+                        plan = engine.run()
+                        plan.status = "ACTIVE"
+                        plan.save()
+
+                    # Generate the EMISchedule if missing
+                    if not plan.emi_schedule.exists():
+                        import datetime
+                        from .models import EMISchedule
+                        first_due = timezone.now().date() + datetime.timedelta(days=plan.installment_frequency_days)
+                        EMISchedule.generate_schedule(plan, first_due)
+
+                else:
+                    if not plan.store:
+                        plan.store = user_store or (getattr(plan.credit_application.sales_person, "store", None) if plan.credit_application and plan.credit_application.sales_person else None)
                     plan.status = "ACTIVE"
-                    plan.save()
+                    plan.save(update_fields=["status", "store"])
+                    # Generate the EMISchedule if missing
+                    if not plan.emi_schedule.exists():
+                        import datetime
+                        from .models import EMISchedule
+                        first_due = timezone.now().date() + datetime.timedelta(days=plan.installment_frequency_days)
+                        EMISchedule.generate_schedule(plan, first_due)
 
-                # Generate the EMISchedule if missing
-                if not plan.emi_schedule.exists():
-                    import datetime
-                    from .models import EMISchedule
-                    first_due = timezone.now().date() + datetime.timedelta(days=plan.installment_frequency_days)
-                    EMISchedule.generate_schedule(plan, first_due)
+                # Update credit application status to APPROVED
+                credit_app = plan.credit_application
+                credit_app.status = "APPROVED"
+                update_app_fields = ["status"]
+                if not credit_app.sales_person and getattr(request.user, "role", None) == "salesperson":
+                    credit_app.sales_person = request.user
+                    update_app_fields.append("sales_person")
+                credit_app.save(update_fields=update_app_fields)
 
-            else:
-                plan.status = "ACTIVE"
-                plan.save(update_fields=["status"])
-                # Generate the EMISchedule if missing
-                if not plan.emi_schedule.exists():
-                    import datetime
-                    from .models import EMISchedule
-                    first_due = timezone.now().date() + datetime.timedelta(days=plan.installment_frequency_days)
-                    EMISchedule.generate_schedule(plan, first_due)
+                # Deduct 1 unit from store stock for the purchased device
+                stock_store = plan.store or user_store or (getattr(credit_app.sales_person, "store", None) if credit_app.sales_person else None)
+                stock_ok, stock_err = _deduct_store_stock(stock_store, plan.device)
+                if not stock_ok:
+                    transaction.set_rollback(True)
+                    return Response({
+                        "status": "error",
+                        "message": stock_err
+                    }, status=status.HTTP_400_BAD_REQUEST)
 
-            # Update credit application status to APPROVED
-            credit_app = plan.credit_application
-            credit_app.status = "APPROVED"
-            credit_app.save(update_fields=["status"])
-
-            # Update customer status to ACTIVE
-            customer = credit_app.customer
-            customer.status = "ACTIVE"
-            customer.save(update_fields=["status"])
+                # Update customer status to ACTIVE
+                customer = credit_app.customer
+                customer.status = "ACTIVE"
+                customer.save(update_fields=["status"])
 
             # Ensure DeviceEnrollmentCustomer is created at loan activation/disbursal if it has an IMEI and not already present
             if credit_app.device_imei:
@@ -5279,6 +5360,13 @@ class LedgerEntryListAPIView(APIView):
             entries = entries.filter(Q(invoice__customer_id=customer_id) | Q(payment_received__customer_id=customer_id))
         if accounting_code_id:
             entries = entries.filter(accounting_code_id=accounting_code_id)
+
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
+        if start_date:
+            entries = entries.filter(entry_date__date__gte=start_date)
+        if end_date:
+            entries = entries.filter(entry_date__date__lte=end_date)
             
         paginator = FinancePlanPagination()
         page = paginator.paginate_queryset(entries, request, view=self)
@@ -5794,6 +5882,12 @@ class JournalEntryListCreateAPIView(APIView):
 
     def get(self, request):
         journal_entries = JournalEntry.objects.all().order_by('-entry_date', '-id')
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
+        if start_date:
+            journal_entries = journal_entries.filter(entry_date__gte=start_date)
+        if end_date:
+            journal_entries = journal_entries.filter(entry_date__lte=end_date)
         paginator = FinancePlanPagination()
         page = paginator.paginate_queryset(journal_entries, request, view=self)
         serializer = JournalEntrySerializer(page, many=True)
@@ -5873,10 +5967,10 @@ class JournalEntryListCreateAPIView(APIView):
 
 
 class FinanceConfigAPIView(APIView):
-    permission_classes = [IsAuthenticatedUser]
+    permission_classes = [AllowAny]
 
     def get(self, request):
-        from .models import RiskTier, LoanTerm, EMIConfiguration, EmployerRule, DecisionRule, InterestPlan
+        from .models import RiskTier, LoanTerm, EMIConfiguration, EmployerRule, DecisionRule, InterestPlan, BankAccount
         
         risk_tiers = list(RiskTier.objects.filter(is_active=True).values())
         loan_terms = list(LoanTerm.objects.filter(is_active=True).values())
@@ -5884,6 +5978,18 @@ class FinanceConfigAPIView(APIView):
         employer_rules = list(EmployerRule.objects.filter(is_active=True).values())
         decision_rules = list(DecisionRule.objects.filter(is_active=True).values())
         
+        for config_dict in emi_config:
+            if config_dict.get('punto_pago_bank_account_id'):
+                pp_bank = BankAccount.objects.filter(id=config_dict['punto_pago_bank_account_id']).select_related('accounting_code').first()
+                if pp_bank and pp_bank.accounting_code:
+                    config_dict['punto_pago_accounting_code_id'] = pp_bank.accounting_code.id
+                    config_dict['punto_pago_accounting_code'] = pp_bank.accounting_code.code
+            if config_dict.get('western_union_bank_account_id'):
+                wu_bank = BankAccount.objects.filter(id=config_dict['western_union_bank_account_id']).select_related('accounting_code').first()
+                if wu_bank and wu_bank.accounting_code:
+                    config_dict['western_union_accounting_code_id'] = wu_bank.accounting_code.id
+                    config_dict['western_union_accounting_code'] = wu_bank.accounting_code.code
+
         # Add interest plans details for each loan term
         for term in loan_terms:
             plans = list(InterestPlan.objects.filter(loan_term_id=term['id'], is_active=True).values())
@@ -5908,13 +6014,52 @@ class FinanceConfigAPIView(APIView):
         if not config:
             config = EMIConfiguration.objects.create(is_active=True)
             
+        from .models import AccountingCode
+        from django.db.models import Q
+
         if "punto_pago_bank_account_id" in request.data:
             punto_pago_bank_account_id = request.data.get("punto_pago_bank_account_id")
             if punto_pago_bank_account_id:
+                bank_acc = None
                 try:
                     bank_acc = BankAccount.objects.get(id=int(punto_pago_bank_account_id))
-                    config.punto_pago_bank_account = bank_acc
                 except (BankAccount.DoesNotExist, ValueError, TypeError):
+                    # Check if matches an existing BankAccount linked to an AccountingCode
+                    bank_acc = BankAccount.objects.filter(
+                        Q(accounting_code_id=punto_pago_bank_account_id) |
+                        Q(accounting_code__code=str(punto_pago_bank_account_id)) |
+                        Q(account_name__icontains="Punto Pago")
+                    ).first()
+
+                    if not bank_acc:
+                        acc_code = None
+                        if str(punto_pago_bank_account_id).isdigit():
+                            acc_code = AccountingCode.objects.filter(id=int(punto_pago_bank_account_id)).first()
+                        if not acc_code:
+                            acc_code = AccountingCode.objects.filter(
+                                Q(code=str(punto_pago_bank_account_id)) |
+                                Q(code="3500") |
+                                Q(name__icontains="Punto Pago")
+                            ).first()
+                        if not acc_code:
+                            acc_code = AccountingCode.objects.create(
+                                code="3500", name="Punto Pago Bank", category="Income"
+                            )
+
+                        bank_acc = BankAccount.objects.filter(accounting_code=acc_code).first()
+                        if not bank_acc:
+                            bank_acc = BankAccount.objects.create(
+                                account_name="Punto Pago Bank",
+                                bank_name="Punto Pago",
+                                account_number=f"PP-{acc_code.code}",
+                                account_holder_name="Ola Credits",
+                                accounting_code=acc_code,
+                                account_type="Bank"
+                            )
+
+                if bank_acc:
+                    config.punto_pago_bank_account = bank_acc
+                else:
                     return Response({
                         "status": "error",
                         "message": f"Bank account with ID {punto_pago_bank_account_id} not found for Punto Pago."
@@ -5925,10 +6070,46 @@ class FinanceConfigAPIView(APIView):
         if "western_union_bank_account_id" in request.data:
             western_union_bank_account_id = request.data.get("western_union_bank_account_id")
             if western_union_bank_account_id:
+                bank_acc = None
                 try:
                     bank_acc = BankAccount.objects.get(id=int(western_union_bank_account_id))
-                    config.western_union_bank_account = bank_acc
                 except (BankAccount.DoesNotExist, ValueError, TypeError):
+                    # Check if matches an existing BankAccount linked to an AccountingCode
+                    bank_acc = BankAccount.objects.filter(
+                        Q(accounting_code_id=western_union_bank_account_id) |
+                        Q(accounting_code__code=str(western_union_bank_account_id)) |
+                        Q(account_name__icontains="Western Union")
+                    ).first()
+
+                    if not bank_acc:
+                        acc_code = None
+                        if str(western_union_bank_account_id).isdigit():
+                            acc_code = AccountingCode.objects.filter(id=int(western_union_bank_account_id)).first()
+                        if not acc_code:
+                            acc_code = AccountingCode.objects.filter(
+                                Q(code=str(western_union_bank_account_id)) |
+                                Q(code="3600") |
+                                Q(name__icontains="Western Union")
+                            ).first()
+                        if not acc_code:
+                            acc_code = AccountingCode.objects.create(
+                                code="3600", name="Western Union Bank", category="Income"
+                            )
+
+                        bank_acc = BankAccount.objects.filter(accounting_code=acc_code).first()
+                        if not bank_acc:
+                            bank_acc = BankAccount.objects.create(
+                                account_name="Western Union Bank",
+                                bank_name="Western Union",
+                                account_number=f"WU-{acc_code.code}",
+                                account_holder_name="Ola Credits",
+                                accounting_code=acc_code,
+                                account_type="Bank"
+                            )
+
+                if bank_acc:
+                    config.western_union_bank_account = bank_acc
+                else:
                     return Response({
                         "status": "error",
                         "message": f"Bank account with ID {western_union_bank_account_id} not found for Western Union."
@@ -6194,9 +6375,24 @@ class MerchantLedgerAPIView(APIView):
         if not store:
             return Response({"status": "error", "message": "Store not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        ledger_entries = MerchantLedgerEntry.objects.filter(store=store).select_related('finance_plan__credit_application__customer').order_by('-entry_date', '-id')
-        last_entry = ledger_entries.first()
+        all_entries = MerchantLedgerEntry.objects.filter(store=store).select_related('finance_plan__credit_application__customer').order_by('-entry_date', '-id')
+        last_entry = all_entries.first()
         outstanding_balance = last_entry.outstanding_balance if last_entry else Decimal('0.00')
+
+        ledger_entries = all_entries
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
+        entry_type = request.query_params.get('entry_type')
+        tx_type = request.query_params.get('type')
+
+        if start_date:
+            ledger_entries = ledger_entries.filter(entry_date__date__gte=start_date)
+        if end_date:
+            ledger_entries = ledger_entries.filter(entry_date__date__lte=end_date)
+        if entry_type and entry_type != 'ALL':
+            ledger_entries = ledger_entries.filter(entry_type=entry_type)
+        if tx_type and tx_type != 'ALL':
+            ledger_entries = ledger_entries.filter(type=tx_type)
 
         return Response({
             "status": "success",

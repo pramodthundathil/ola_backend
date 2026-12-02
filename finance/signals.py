@@ -43,6 +43,8 @@ def seed_default_accounting_codes():
 
 @receiver(post_save, sender=FinancePlan)
 def create_emi_schedule(sender, instance, created, **kwargs):
+    if kwargs.get('raw', False):
+        return
     if not created and instance.status != "DRAFT":
         return
 
@@ -75,6 +77,8 @@ def create_emi_schedule(sender, instance, created, **kwargs):
 
 @receiver(post_save, sender='store.Store')
 def create_store_vendor(sender, instance, created, **kwargs):
+    if kwargs.get('raw', False):
+        return
     if created:
         from finance.models import Vendor
         vendor_name = instance.name

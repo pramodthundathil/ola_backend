@@ -167,7 +167,7 @@ class CanManageUsers(permissions.BasePermission):
         return (
             request.user 
             and request.user.is_authenticated 
-            and request.user.role in ['admin', 'global_manager']
+            and request.user.role in ['admin', 'global_manager', 'store_manager']
         )
 
 

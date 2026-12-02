@@ -209,7 +209,10 @@ class CustomerManagementView(APIView):
 
                 # Filter salesperson to their corresponding loans/applications only
                 if request.user.role == 'salesperson':
-                    app_qs = app_qs.filter(sales_person=request.user)
+                    app_qs = app_qs.filter(
+                        Q(sales_person=request.user) |
+                        Q(finance_plan__created_by=request.user)
+                    )
                 
                 # Filter store manager to store they belong to or chose
                 elif request.user.role == 'store_manager':
@@ -506,7 +509,12 @@ class CustomerManagementView(APIView):
             ).first()
 
             if existing_customer:
-                latest_app = existing_customer.credit_applications.order_by("-created_at").first()
+                app_qs = existing_customer.credit_applications.order_by("-created_at")
+                if getattr(request.user, "role", None) == "salesperson":
+                    app_qs = app_qs.filter(
+                        Q(sales_person=request.user) | Q(sales_person__isnull=True)
+                    )
+                latest_app = app_qs.first()
                 if not latest_app or latest_app.status in ["APPROVED", "REJECTED", "EXPIRED"]:
                     existing_customer.otp_verified = False
                     existing_customer.save(update_fields=["otp_verified"])
@@ -537,7 +545,12 @@ class CustomerManagementView(APIView):
 
             credit_score = credit_data.get("data", {}).get("credit_score", {})
             source = credit_data.get("data", {}).get("source", "experian")
-            latest_app = customer.credit_applications.order_by("-created_at").first()
+            app_qs = customer.credit_applications.order_by("-created_at")
+            if getattr(request.user, "role", None) == "salesperson":
+                app_qs = app_qs.filter(
+                    Q(sales_person=request.user) | Q(sales_person__isnull=True)
+                )
+            latest_app = app_qs.first()
             if latest_app and latest_app.status in ["APPROVED", "REJECTED", "EXPIRED"]:
                 latest_app = None
 
@@ -715,7 +728,11 @@ class CustomerManagementView(APIView):
                 if request.user.role == 'salesperson':
                     customer = Customer.objects.filter(
                         Q(id=customer_id) &
-                        (Q(created_by=request.user) | Q(credit_applications__sales_person=request.user))
+                        (
+                            Q(created_by=request.user) |
+                            Q(credit_applications__sales_person=request.user) |
+                            Q(credit_applications__finance_plan__created_by=request.user)
+                        )
                     ).distinct().get()
                 else:
                     customer = Customer.objects.get(id=customer_id)
@@ -737,7 +754,12 @@ class CustomerManagementView(APIView):
                     cache.delete(f"otp_{phone}")
                     customer.otp_verified = True
                     customer.save(update_fields=["otp_verified"])
-                    latest_app = customer.credit_applications.order_by("-created_at").first()
+                    app_qs = customer.credit_applications.order_by("-created_at")
+                    if request.user.role == 'salesperson':
+                        app_qs = app_qs.filter(
+                            Q(sales_person=request.user) | Q(sales_person__isnull=True)
+                        )
+                    latest_app = app_qs.first() or customer.credit_applications.order_by("-created_at").first()
                     if latest_app:
                         latest_app.otp_verified = True
                         latest_app.save(update_fields=["otp_verified"])
@@ -2072,7 +2094,12 @@ class CustomerDashboardAPIView(APIView):
             }, status=status.HTTP_404_NOT_FOUND)
 
         if request.user.role == 'salesperson':
-            is_owner = (customer.created_by == request.user) or customer.credit_applications.filter(sales_person=request.user).exists()
+            is_owner = (
+                customer.created_by == request.user
+                or customer.credit_applications.filter(
+                    Q(sales_person=request.user) | Q(finance_plan__created_by=request.user)
+                ).exists()
+            )
             if not is_owner:
                 return Response({
                     "status": "error",
@@ -2082,7 +2109,15 @@ class CustomerDashboardAPIView(APIView):
         # --- related data ---
         identity = getattr(customer, "identity_verification", None)
         latest_credit_score = customer.credit_scores.order_by("-created_at").first()
-        latest_application = customer.credit_applications.order_by("-created_at").first()
+        if request.user.role == 'salesperson':
+            latest_application = (
+                customer.credit_applications.filter(
+                    Q(sales_person=request.user) | Q(finance_plan__created_by=request.user)
+                ).order_by("-created_at").first()
+                or customer.credit_applications.order_by("-created_at").first()
+            )
+        else:
+            latest_application = customer.credit_applications.order_by("-created_at").first()
         decision_engine = getattr(latest_application, "decision_engine_result", None) if latest_application else None
         device_enrollment = getattr(latest_application, "device_enrollment", None) if latest_application else None
         personal_refs = customer.personal_references.all()

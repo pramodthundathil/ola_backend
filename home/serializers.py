@@ -427,6 +427,11 @@ class AdminUserUpdateSerializer(serializers.ModelSerializer):
         required=False,
         allow_null=True
     )
+    password = serializers.CharField(
+        write_only=True,
+        required=False,
+        allow_blank=True
+    )
     
     class Meta:
         model = User
@@ -440,7 +445,8 @@ class AdminUserUpdateSerializer(serializers.ModelSerializer):
             'is_verified',
             'employee_id',
             'commission_rate',
-            'is_active'
+            'is_active',
+            'password'
         ]
         
     def validate(self, attrs):
@@ -457,6 +463,10 @@ class AdminUserUpdateSerializer(serializers.ModelSerializer):
         # Unique employee_id validation excluding current user
         if employee_id and User.objects.exclude(pk=instance.pk).filter(employee_id=employee_id).exists():
             raise serializers.ValidationError({"employee_id": "A user with this employee ID already exists."})
+            
+        password = attrs.get('password')
+        if password and len(password) < 6:
+            raise serializers.ValidationError({"password": "Password must be at least 6 characters long."})
             
         # Role-based store validation
         STORE_REQUIRED_ROLES = [User.STORE_MANAGER, User.SALESPERSON]
@@ -475,11 +485,16 @@ class AdminUserUpdateSerializer(serializers.ModelSerializer):
         return attrs
 
     def update(self, instance, validated_data):
+        password = validated_data.pop('password', None)
         old_role = instance.role
         old_store = instance.store
         
         # Perform standard update
         user = super().update(instance, validated_data)
+        
+        if password:
+            user.set_password(password)
+            user.save(update_fields=['password'])
         
         new_role = user.role
         new_store = user.store

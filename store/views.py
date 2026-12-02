@@ -149,6 +149,33 @@ class CorregimientoViewSet(viewsets.ModelViewSet):
 
 # ==================== STORE MANAGEMENT ====================
 
+def _get_store_for_user(user):
+    """
+    Resolves the store assigned to a store manager or salesperson.
+    Checks store_manager link, user.store relation, and user.store_id.
+    Auto-syncs store_manager on Store if missing.
+    """
+    if not user or not user.is_authenticated:
+        return None
+    store = Store.objects.filter(store_manager=user).first()
+    if store:
+        return store
+    if getattr(user, 'store', None):
+        store = user.store
+        if store and user.role == 'store_manager' and store.store_manager_id is None:
+            store.store_manager = user
+            store.save(update_fields=['store_manager'])
+        return store
+    store_id = getattr(user, 'store_id', None)
+    if store_id:
+        store = Store.objects.filter(id=store_id).first()
+        if store and user.role == 'store_manager' and store.store_manager_id is None:
+            store.store_manager = user
+            store.save(update_fields=['store_manager'])
+        return store
+    return None
+
+
 class StoreViewSet(viewsets.ModelViewSet):
     """
     ViewSet for managing stores.
@@ -193,7 +220,7 @@ class StoreViewSet(viewsets.ModelViewSet):
         
         # Store Manager sees only their store
         elif user.role == 'store_manager':
-            queryset = Store.objects.filter(store_manager=user)
+            queryset = Store.objects.filter(Q(store_manager=user) | Q(id=user.store_id))
         
         # Salesperson sees only their store
         elif user.role == 'salesperson' and user.store_id:
@@ -349,31 +376,14 @@ class StoreViewSet(viewsets.ModelViewSet):
         """
         user = request.user
         
-        if user.role == 'store_manager':
-            try:
-                store = Store.objects.get(store_manager=user)
-                serializer = StoreDetailSerializer(store)
-                return Response(serializer.data)
-            except Store.DoesNotExist:
-                return Response(
-                    {'error': 'No store assigned to you.'},
-                    status=status.HTTP_404_NOT_FOUND
-                )
-        elif user.role == 'salesperson' and user.store_id:
-            try:
-                store = Store.objects.get(id=user.store_id)
-                serializer = StoreDetailSerializer(store)
-                return Response(serializer.data)
-            except Store.DoesNotExist:
-                return Response(
-                    {'error': 'Store not found.'},
-                    status=status.HTTP_404_NOT_FOUND
-                )
-        else:
-            return Response(
-                {'error': 'You are not assigned to any store.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+        store = _get_store_for_user(user)
+        if store:
+            serializer = StoreDetailSerializer(store)
+            return Response(serializer.data)
+        return Response(
+            {'error': 'No store assigned to you.'},
+            status=status.HTTP_404_NOT_FOUND
+        )
 
     @swagger_auto_schema(
         method='get',
@@ -405,21 +415,12 @@ class StoreViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_403_FORBIDDEN
             )
         
-        if user.role == 'store_manager':
-            try:
-                store = Store.objects.get(store_manager=user)
-            except Store.DoesNotExist:
-                return Response(
-                    {'error': 'No store assigned to you.'},
-                    status=status.HTTP_404_NOT_FOUND
-                )
-        else:
-            store = user.store
-            if not store:
-                return Response(
-                    {'error': 'No store assigned to you.'},
-                    status=status.HTTP_404_NOT_FOUND
-                )
+        store = _get_store_for_user(user)
+        if not store:
+            return Response(
+                {'error': 'No store assigned to you.'},
+                status=status.HTTP_404_NOT_FOUND
+            )
         
         if request.method == 'GET':
             from products.models import ProductModel
@@ -514,9 +515,8 @@ class StoreViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_403_FORBIDDEN
             )
         
-        try:
-            store = Store.objects.get(store_manager=user)
-        except Store.DoesNotExist:
+        store = _get_store_for_user(user)
+        if not store:
             return Response(
                 {'error': 'No store assigned to you.'},
                 status=status.HTTP_404_NOT_FOUND
@@ -541,9 +541,9 @@ class StoreViewSet(viewsets.ModelViewSet):
             )
             
         sales = FinancePlan.objects.filter(
-            device=product_model,
-            credit_application__sales_person__store=store
-        ).select_related('credit_application', 'credit_application__sales_person', 'credit_application__customer')
+            Q(store=store) | Q(credit_application__sales_person__store=store),
+            device=product_model
+        ).select_related('credit_application', 'credit_application__sales_person', 'credit_application__customer').distinct()
         
         sales_data = []
         for sale in sales:
@@ -643,8 +643,8 @@ class StoreViewSet(viewsets.ModelViewSet):
         from finance.models import FinancePlan
         
         sales = FinancePlan.objects.filter(
-            credit_application__sales_person__store=store
-        ).select_related('device', 'credit_application', 'credit_application__sales_person', 'credit_application__customer')
+            Q(store=store) | Q(credit_application__sales_person__store=store)
+        ).select_related('device', 'credit_application', 'credit_application__sales_person', 'credit_application__customer').distinct()
         
         sales_data = []
         for sale in sales:
@@ -802,10 +802,10 @@ class StorePerformanceViewSet(viewsets.ModelViewSet):
         
         # Store Manager sees only their store
         elif user.role == 'store_manager':
-            try:
-                store = Store.objects.get(store_manager=user)
+            store = _get_store_for_user(user)
+            if store:
                 queryset = queryset.filter(store=store)
-            except Store.DoesNotExist:
+            else:
                 queryset = StorePerformance.objects.none()
         
         else:
@@ -849,22 +849,20 @@ def store_dashboard_stats(request):
         })
     
     elif user.role == 'store_manager':
-        try:
-            store = Store.objects.get(store_manager=user)
-            salespersons_count = store.get_salespersons_count()
-            
-            return Response({
-                'store_id': str(store.id),
-                'store_name': store.name,
-                'total_salespersons': salespersons_count,
-                'monthly_target': float(store.monthly_target),
-                'role': user.role
-            })
-        except Store.DoesNotExist:
+        store = _get_store_for_user(user)
+        if not store:
             return Response({
                 'error': 'No store assigned.',
                 'role': user.role
             })
+        salespersons_count = store.get_salespersons_count()
+        return Response({
+            'store_id': str(store.id),
+            'store_name': store.name,
+            'total_salespersons': salespersons_count,
+            'monthly_target': float(store.monthly_target),
+            'role': user.role
+        })
     
     else:
         return Response({

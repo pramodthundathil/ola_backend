@@ -474,7 +474,8 @@ class ProductModelListCreateView(APIView):
             if store and not store.avail_all_models:
                 available_product_ids = StoreProductAvailability.objects.filter(
                     store=store,
-                    in_stock=True
+                    in_stock=True,
+                    stock_qty__gt=0
                 ).values_list('product_model_id', flat=True)
                 products = products.filter(id__in=available_product_ids)
 
